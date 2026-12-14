@@ -443,6 +443,8 @@ class SessionControl:
         self.states = {}          # onlineId -> 'connecting' | 'connected' | 'disconnected'
         self.remote_muted = set()  # onlineIds that turned their voice chat off
         self.silenced = set()      # onlineIds the UI muted locally; replaced whole by the UI
+        self.volumes = {}          # onlineId -> volume factor for this listener; replaced whole by the UI
+        self.mic_volume = 1.0      # factor for our own microphone, set by the UI
         self.invites = queue.SimpleQueue()  # {'account_id', 'online_id'} from the UI thread
         self.sharing = set()       # onlineIds sharing their screen
         self.watch = queue.SimpleQueue()  # ('watch', onlineId, quality) or ('stop',) from the UI thread
@@ -541,6 +543,8 @@ async def run(args, control=None, log=print):
                 control.states = {names[a]: voice.state(a) for a in names if a != account}
                 control.remote_muted = {names[a] for a, m in voice.members.items() if a != account and mic_muted(m)}
                 output.silenced = {a for a, n in names.items() if n in control.silenced}
+                output.volumes = {a: control.volumes[n] for a, n in names.items() if n in control.volumes}
+                source.gain = control.mic_volume
                 control.sharing = {names[a] for a, m in voice.members.items() if a != account and m.get('isOnShareScreen')}
                 while True:
                     try:

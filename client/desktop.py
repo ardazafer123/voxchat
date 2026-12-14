@@ -4,6 +4,7 @@ import logging
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import math
 from pathlib import Path
 import queue
@@ -15,11 +16,11 @@ import urllib.error
 
 from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QObject, QPointF, QRectF, QSize, QTimer, Qt,
     QUrl, QVariantAnimation)
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QLinearGradient, QPainter, QPainterPath,
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QLinearGradient, QPainter, QPainterPath,
     QPen, QPixmap, QRadialGradient)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractScrollArea, QApplication, QCheckBox, QComboBox,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMenu, QMessageBox, QPlainTextEdit, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
+    QMenu, QMessageBox, QPlainTextEdit, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QWidgetAction)
 
 import os
 import platform
@@ -102,6 +103,14 @@ QLabel#unread {{ color: #ffffff; background: {ACCENT}; border-radius: 10px; padd
 QFrame#updateBar {{ background: #12245c; border-bottom: 1px solid #2c4aa8; }}
 QLabel#updateText {{ color: {TEXT}; }}
 QToolTip {{ background: {SURFACE2}; color: {TEXT}; border: 1px solid {LINE}; padding: 4px 8px; }}
+QSlider::groove:horizontal {{ height: 6px; border-radius: 3px; background: {LINE}; }}
+QSlider::sub-page:horizontal {{ height: 6px; border-radius: 3px; background: {ACCENT}; }}
+QSlider::handle:horizontal {{ width: 16px; height: 16px; margin: -5px 0; border-radius: 8px; background: {TEXT}; }}
+QSlider::handle:horizontal:hover {{ background: #ffffff; }}
+QMenu {{ background: {SURFACE2}; border: 1px solid {LINE}; border-radius: 12px; padding: 6px; }}
+QMenu::item {{ padding: 7px 14px; border-radius: 8px; }}
+QMenu::item:selected {{ background: {ACCENT}; }}
+QMenu::separator {{ height: 1px; background: {LINE}; margin: 4px 8px; }}
 '''
 
 
@@ -705,6 +714,38 @@ class Dot(QWidget):
         painter.drawEllipse(QRectF(1, 1, 8, 8))
 
 
+VOLUMES_PATH = Path(CONFIG_DIR) / 'volumes.json'
+
+
+def load_volumes():
+    """In-app volumes in percent: {'mic': 100, 'people': {onlineId: percent}}."""
+    try:
+        saved = json.loads(VOLUMES_PATH.read_text())
+        return {'mic': int(saved.get('mic', 100)), 'people': {str(k): int(v) for k, v in saved.get('people', {}).items()}}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {'mic': 100, 'people': {}}
+
+
+def volume_slider(value, on_change):
+    """0-200 % slider with its value beside it; 100 % is unchanged."""
+    row = QWidget()
+    line = QHBoxLayout(row)
+    line.setContentsMargins(0, 0, 0, 0)
+    line.setSpacing(12)
+    slider = QSlider(Qt.Orientation.Horizontal)
+    slider.setRange(0, 200)
+    slider.setPageStep(10)
+    slider.setValue(value)
+    slider.setMinimumWidth(160)
+    shown = label(f'{value}%', 'muted')
+    shown.setFixedWidth(42)
+    shown.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    slider.valueChanged.connect(lambda v: (shown.setText(f'{v}%'), on_change(v)))
+    line.addWidget(slider, 1)
+    line.addWidget(shown)
+    return row
+
+
 class Meter(QWidget):
     """Horizontal input meter made of rounded segments."""
 
@@ -1264,6 +1305,7 @@ class PartyWindow(QWidget):
         self.avatars = {}
         self.member_status = {}
         self.silenced = set()  # onlineIds muted for this listener only, during a call
+        self.volumes = load_volumes()
         self.roster = []
         self.faces_wanted = set()  # onlineIds whose profile picture was requested
         self.images_wanted = set()  # game and trophy art URLs requested
@@ -1826,6 +1868,9 @@ class PartyWindow(QWidget):
                 column.addWidget(extra)
                 self.meter_hint = label('Input level shows during a call.', 'small')
                 column.addWidget(self.meter_hint)
+                column.addSpacing(4)
+                column.addWidget(label('Volume', 'muted'))
+                column.addWidget(volume_slider(self.volumes['mic'], lambda v: self.set_volume(None, v)))
             column.addStretch()
             cards.addWidget(card, 1)
         body.addLayout(cards)
@@ -1865,6 +1910,7 @@ class PartyWindow(QWidget):
 
     def set_status(self, text, state='idle'):
         self.status.setText(text)
+        self.status.setToolTip(text)  # the pill is one line; a long status is cut off
         color = {'idle': TEXT3, 'busy': ACCENT, 'live': LIVE, 'error': DANGER}[state]
         self.dot.set_state(color, state == 'busy')
 
@@ -1936,7 +1982,7 @@ class PartyWindow(QWidget):
             face = Avatar(name, 96)
             face.muted = name == self.me and self.control is not None and self.control.muted.is_set()
             if name != self.me:
-                face.on_click = lambda n=name: self.toggle_silence(n)
+                face.on_click = lambda n=name: self.member_menu(n, QCursor.pos())
             self.avatars[name] = face
             column.addWidget(face, 0, Qt.AlignmentFlag.AlignHCenter)
             caption = label(name, 'h3')
@@ -1994,12 +2040,48 @@ class PartyWindow(QWidget):
         text, color = {'connecting': ('Connecting…', TEXT2), 'disconnected': ('Disconnected · no audio', DANGER)}.get(
             state, ('Muted for you', TEXT2) if name in self.silenced else
             ('Muted', TEXT2) if name in self.control.remote_muted else
-            ('Sharing screen', LIVE) if name in self.control.sharing else ('', TEXT2))
+            ('Sharing screen', LIVE) if name in self.control.sharing else
+            (f"Volume {self.volumes['people'][name]}% for you", TEXT2) if name in self.volumes['people'] else ('', TEXT2))
         if status.text() != text:
             status.setText(text)
             status.setStyleSheet(f'color: {color}; font-size: 12px;')  # app QSS overrides setFont
         self.avatars[name].setCursor(Qt.CursorShape.PointingHandCursor)
-        self.avatars[name].setToolTip(('Unmute' if name in self.silenced else 'Mute') + f' {name} for you')
+        self.avatars[name].setToolTip(f'Volume and mute for {name}')
+
+    def member_menu(self, name, pos):
+        menu = QMenu(self)
+        box = QWidget()
+        column = QVBoxLayout(box)
+        column.setContentsMargins(14, 10, 14, 8)
+        column.setSpacing(8)
+        column.addWidget(label(f'{name} volume for you', 'small'))
+        column.addWidget(volume_slider(self.volumes['people'].get(name, 100), lambda v: self.set_volume(name, v)))
+        holder = QWidgetAction(menu)
+        holder.setDefaultWidget(box)
+        menu.addAction(holder)
+        menu.addSeparator()
+        menu.addAction(('Unmute' if name in self.silenced else 'Mute') + ' for you', lambda: self.toggle_silence(name))
+        menu.exec(pos)
+
+    def set_volume(self, name, percent):
+        """name None is our own microphone; volumes apply live and persist."""
+        if name is None:
+            self.volumes['mic'] = percent
+        elif percent == 100:
+            self.volumes['people'].pop(name, None)
+        else:
+            self.volumes['people'][name] = percent
+        self.apply_volumes()
+        try:
+            VOLUMES_PATH.parent.mkdir(parents=True, exist_ok=True)
+            VOLUMES_PATH.write_text(json.dumps(self.volumes))
+        except OSError:
+            pass  # the volume still applies for this run
+
+    def apply_volumes(self):
+        if self.control is not None:
+            self.control.mic_volume = self.volumes['mic'] / 100
+            self.control.volumes = {n: v / 100 for n, v in self.volumes['people'].items()}  # replaced whole
 
     def toggle_silence(self, name):
         if self.control is None:
@@ -2938,6 +3020,7 @@ class PartyWindow(QWidget):
         options = VoiceOptions(party['sessionId'], owner,
                                self.input_box.currentData(), self.output_box.currentData())
         self.control = SessionControl()
+        self.apply_volumes()
         self.set_status('Joining ' + owner + "'s party…", 'busy')
         self.start_worker(lambda: asyncio.run(run(options, self.control, self.log)))
         self.ticker.start(33)
@@ -2961,6 +3044,7 @@ class PartyWindow(QWidget):
         options = VoiceOptions(None, self.me, self.input_box.currentData(), self.output_box.currentData(), create=True)
         self.hosting = True
         self.control = SessionControl()
+        self.apply_volumes()
         self.set_status('Starting your party…', 'busy')
         self.start_worker(lambda: asyncio.run(run(options, self.control, self.log)))
         self.ticker.start(33)

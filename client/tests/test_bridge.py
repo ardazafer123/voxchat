@@ -39,6 +39,60 @@ class OfferFixTest(unittest.TestCase):
                          'v=0\r\nc=IN IP4 192.0.2.7\r\na=rtcp:9 IN IP4 0.0.0.0\r\n')
         self.assertEqual(fix_offer_sdp('c=IN IP4 192.0.2.7\r\n'), 'c=IN IP4 192.0.2.7\r\n')
 
+    def test_renegotiated_line_without_transport_lines_gets_them(self):
+        import asyncio
+        from aiortc import RTCPeerConnection, RTCSessionDescription
+        from live.bridge import fix_offer_sdp
+        line = 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\n{transport}a=rtpmap:111 opus/48000/2\r\na=recvonly\r\n'
+        transport = ('a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=fingerprint:sha-256 '
+                     + ':'.join(['AB'] * 32) + '\r\na=setup:actpass\r\na=rtcp-mux\r\n')
+        offer = ('v=0\r\no=- 0 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\n'
+                 + line.format(mid=0, transport=transport) + line.format(mid=1, transport=''))
+
+        async def accept(sdp):
+            pc = RTCPeerConnection()
+            try:
+                await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type='offer'))
+            finally:
+                await pc.close()
+
+        with self.assertRaisesRegex(ValueError, 'username fragment'):
+            asyncio.run(accept(offer))
+        asyncio.run(accept(fix_offer_sdp(offer)))
+        fixed = fix_offer_sdp(offer)
+        for attr in ('a=ice-ufrag:abcd', 'a=setup:actpass', 'a=rtcp-mux\r\n'):
+            self.assertEqual(fixed.count(attr), 2)
+        self.assertEqual(fix_offer_sdp(fixed), fixed)
+
+
+    def test_line_of_member_who_left_becomes_inactive(self):
+        import asyncio
+        from aiortc import RTCPeerConnection, RTCSessionDescription
+        from live.bridge import fix_offer_sdp
+        transport = ('a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=fingerprint:sha-256 '
+                     + ':'.join(['AB'] * 32) + '\r\na=setup:actpass\r\na=rtcp-mux\r\n')
+        offer = ('v=0\r\no=- 0 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n'
+                 'm=audio 9 UDP/TLS/RTP/SAVPF 111 13\r\nc=IN IP4 0.0.0.0\r\n' + transport
+                 + 'a=mid:0\r\na=recvonly\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:13 CN/8000\r\n'
+                 'm=audio 0 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\na=mid:3\r\na=sendonly\r\n')
+
+        async def accept(sdp):
+            pc = RTCPeerConnection()
+            try:
+                await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type='offer'))
+                return [t.direction for t in pc.getTransceivers()]
+            finally:
+                await pc.close()
+
+        with self.assertRaisesRegex(ValueError, 'username fragment'):
+            asyncio.run(accept(offer))
+        fixed = fix_offer_sdp(offer)
+        self.assertIn('m=audio 0 UDP/TLS/RTP/SAVPF 111 13\r\n', fixed)
+        self.assertTrue(fixed.endswith('a=rtpmap:13 CN/8000\r\na=inactive\r\n'))
+        self.assertNotIn('a=sendonly', fixed)
+        asyncio.run(accept(fixed))
+        self.assertEqual(fix_offer_sdp(fixed), fixed)
+
 
 def cd4(fields):
     return {'customData4': base64.b64encode(json.dumps(fields).encode()).decode()}

@@ -20,7 +20,8 @@ def temp_store(case):
     root = case.enterContext(tempfile.TemporaryDirectory())
     for module, name, value in ((auth, 'ACCOUNTS_DIR', root + '/accounts'), (auth, 'ACTIVE_PATH', root + '/active'),
                                 (auth, 'DEFAULT_NPSSO_PATH', root + '/npsso'), (desktop, 'DEFAULT_NPSSO_PATH', root + '/npsso'),
-                                (desktop, 'LOG_PATH', desktop.Path(root) / 'voxchat.log')):
+                                (desktop, 'LOG_PATH', desktop.Path(root) / 'voxchat.log'),
+                                (desktop, 'VOLUMES_PATH', desktop.Path(root) / 'volumes.json')):
         case.enterContext(patch.object(module, name, value))
     case.enterContext(patch.dict(os.environ, {'PSN_NPSSO': ''}))
     return root
@@ -413,14 +414,27 @@ class DesktopTest(unittest.TestCase):
                                   'gone': 'Disconnected · no audio'})
         self.assertTrue(window.avatars['pal'].muted)
         self.assertEqual(window.avatars['slow'].state, 'connecting')
-        window.avatars['pal'].on_click()
-        self.assertEqual(control.silenced, {'pal'})
-        window.tick()
-        self.assertEqual(window.member_status['pal'].text(), 'Muted for you')
-        self.assertTrue(window.avatars['pal'].silenced)
-        window.avatars['pal'].on_click()
-        self.assertEqual(control.silenced, set())
-        window.avatars['pal'].on_click()
+        opened = []
+
+        class Menu(desktop.QMenu):
+            def exec(self, pos):  # pick "Mute for you" instead of waiting for a real click
+                opened.append(self)
+                self.actions()[-1].trigger()
+
+        with patch.object(desktop, 'QMenu', Menu):
+            window.avatars['pal'].on_click()
+            self.assertEqual(control.silenced, {'pal'})
+            window.tick()
+            self.assertEqual(window.member_status['pal'].text(), 'Muted for you')
+            self.assertTrue(window.avatars['pal'].silenced)
+            window.avatars['pal'].on_click()
+            self.assertEqual(control.silenced, set())
+            self.assertEqual(opened[1].actions()[-1].text(), 'Unmute for you')
+            window.avatars['pal'].on_click()
+        slider = opened[0].findChild(desktop.QSlider)
+        slider.setValue(40)  # the menu's volume slider applies live and is saved
+        self.assertEqual(control.volumes, {'pal': .4})
+        self.assertEqual(desktop.load_volumes()['people'], {'pal': 40})
         window.events.put(('done', None))
         window.poll()
         self.assertEqual(window.silenced, set())

@@ -187,6 +187,9 @@ def exchange_npsso_for_code(npsso: str) -> str:
         resp = opener.open(req, timeout=30)
         location = resp.headers.get("Location", "")
     except urllib.error.HTTPError as err:
+        if err.code == 429:
+            # Not an auth failure: the npsso is fine, so don't tell the user to replace it.
+            raise RuntimeError("Too many sign-ins. Wait 15 minutes, then reopen VoxChat.") from err
         location = err.headers.get("Location", "") if err.headers else ""
         if not location:
             raise AuthError(f"authorize failed: HTTP {err.code}") from err

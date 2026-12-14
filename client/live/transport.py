@@ -27,7 +27,7 @@ class Response:
 
 
 def _send(method: str, url: str, token: str, body: bytes | None,
-          extra_headers: dict | None) -> Response:
+          extra_headers: dict | None, context=None) -> Response:
     headers = {
         "Authorization": "Bearer " + token,
         "Accept": "application/json",
@@ -39,7 +39,7 @@ def _send(method: str, url: str, token: str, body: bytes | None,
         headers.update(extra_headers)
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=30, context=context) as resp:
             text = resp.read().decode("utf-8", "replace")
             status = resp.status
             hdrs = dict(resp.headers)
@@ -60,9 +60,9 @@ def get(group: str, path: str, token: str, query: str = "",
     return _send("GET", url, token, None, extra_headers)
 
 
-def get_url(url: str, token: str, extra_headers: dict | None = None) -> Response:
+def get_url(url: str, token: str, extra_headers: dict | None = None, context=None) -> Response:
     """GET an absolute URL (for ASM base-URL resolution, etc.)."""
-    return _send("GET", url, token, None, extra_headers)
+    return _send("GET", url, token, None, extra_headers, context)
 
 
 def send_spec(spec, token: str, extra_headers: dict | None = None) -> Response:

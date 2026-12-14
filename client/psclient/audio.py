@@ -3,6 +3,7 @@ import asyncio
 from collections import deque
 from fractions import Fraction
 import math
+import os
 import threading
 import time
 import uuid
@@ -18,6 +19,20 @@ def level(samples):
     return float(np.sqrt(np.mean(np.square(samples.astype(np.float32))))) / 32768 if samples.size else 0.0
 
 
+def scaled(samples, gain):
+    """int16 samples times a volume factor, clipped."""
+    if gain == 1:
+        return samples
+    return np.clip(samples.astype(np.float32) * gain, -32768, 32767).astype(np.int16)
+
+
+def name_stream(role):
+    """PipeWire names both streams "ALSA [python]", so the system mixer can't tell the mic from the
+    speaker. It reads this per stream when one opens; other systems ignore it."""
+    os.environ['PIPEWIRE_PROPS'] = (f'{{ application.name = "VoxChat" media.name = "VoxChat {role}" '
+                                    f'node.description = "VoxChat {role}" }}')
+
+
 class AudioInput(MediaStreamTrack):
     kind = 'audio'
 
@@ -31,6 +46,7 @@ class AudioInput(MediaStreamTrack):
         self._pts = 0
         self._started = None
         self.muted = False
+        self.gain = 1.0  # set by the call loop from the in-app microphone volume
         self.level = 0.0
 
     def start(self):
@@ -49,6 +65,7 @@ class AudioInput(MediaStreamTrack):
         def callback(indata, frames, time, status):
             loop.call_soon_threadsafe(enqueue, indata.copy())
 
+        name_stream('microphone')
         self._stream = sd.InputStream(device=self.device, channels=1, samplerate=48000,
                                       dtype='int16', blocksize=960, callback=callback)
         self._stream.start()
@@ -74,6 +91,7 @@ class AudioInput(MediaStreamTrack):
                 block = np.zeros(960, dtype=np.int16)
         if self.muted:
             block = np.zeros_like(block)
+        block = scaled(block, self.gain)
         self.level = level(block)
         frame = av.AudioFrame.from_ndarray(block.reshape(1, -1), format='s16', layout='mono')
         frame.sample_rate, frame.time_base, frame.pts = 48000, Fraction(1, 48000), self._pts
@@ -115,6 +133,7 @@ class AudioOutput:
         self.peak = 0
         self.levels = {}
         self.silenced = set()  # names muted for this listener only
+        self.volumes = {}  # name -> volume factor for this listener only; missing means 1
         self.last_frame = {}
 
     def start(self):
@@ -138,6 +157,7 @@ class AudioOutput:
                             queue[0] = data[count:]
             outdata[:, 0] = np.clip(mixed, -32768, 32767).astype(np.int16)
 
+        name_stream('speaker')
         self._stream = sd.OutputStream(device=self.device, channels=1, samplerate=48000,
                                        dtype='int16', blocksize=960, callback=callback)
         self._stream.start()
@@ -161,7 +181,7 @@ class AudioOutput:
                 if self.enabled and name not in self.silenced:
                     for output in resampler.resample(frame):
                         with self._lock:
-                            queue.append(output.to_ndarray().reshape(-1))
+                            queue.append(scaled(output.to_ndarray().reshape(-1), self.volumes.get(name, 1.0)))
         finally:
             with self._lock:
                 self._buffers.pop(key, None)

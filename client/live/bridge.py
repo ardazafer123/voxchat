@@ -41,8 +41,33 @@ def member_bridge_peer(member, bridge_id):
 
 
 def fix_offer_sdp(sdp):
-    """Bridge `c=` lines put the address before the type (`c=IN <addr> IP4`)."""
-    return re.sub(r'^c=IN ([^ \r\n]+) (IP[46])(?=\r?$)', r'c=IN \2 \1', sdp, flags=re.M)
+    """Bridge `c=` lines put the address before the type (`c=IN <addr> IP4`), and a renegotiated
+    offer can hold media lines without the transport lines (ICE credentials, `rtcp-mux`, ...), which
+    aiortc refuses. All lines share one bundled transport, so such a line takes those of the others.
+    A member who leaves stays as a bare line without codecs, which aiortc also refuses; that line
+    takes the codecs of a live line of its kind and becomes inactive."""
+    sdp = re.sub(r'^c=IN ([^ \r\n]+) (IP[46])(?=\r?$)', r'c=IN \2 \1', sdp, flags=re.M)
+    names = ('ice-ufrag', 'ice-pwd', 'fingerprint', 'setup', 'rtcp-mux')
+    shared = {n: m.group(0) for n in names if (m := re.search(rf'^a={n}(?::[^\r\n]*)?(?=\r?$)', sdp, flags=re.M))}
+    newline = '\r\n' if '\r\n' in sdp else '\n'
+    head, *sections = re.split(r'(?m)^(?=m=)', sdp)
+    has_codecs = lambda s: re.search(r'^a=rtpmap:', s, flags=re.M)
+    for i, section in enumerate(sections):
+        kind = section[2:7]
+        donor = kind in ('audio', 'video') and not has_codecs(section) and next(
+            (s for s in sections if s.startswith('m=' + kind) and has_codecs(s)), None)
+        if donor:
+            first, *lines = section.split(newline)
+            first = ' '.join(first.split()[:3] + donor.split(newline)[0].split()[3:])
+            lines = [l for l in lines if l.strip() and l not in ('a=sendrecv', 'a=sendonly', 'a=recvonly', 'a=inactive')]
+            codecs = re.findall(r'^a=(?:rtpmap|fmtp|rtcp-fb|ptime):[^\r\n]*', donor, flags=re.M)
+            section = sections[i] = newline.join([first, *lines, *codecs, 'a=inactive']) + newline
+        missing = [line for n, line in shared.items() if not re.search(rf'^a={n}(?::|\r?$)', section, flags=re.M)
+                   and not (n == 'rtcp-mux' and section.startswith('m=application'))]
+        if missing:
+            first, _, rest = section.partition(newline)
+            sections[i] = first + newline + newline.join(missing) + newline + rest
+    return head + ''.join(sections)
 
 
 async def resolve_candidates(sdp):
@@ -200,7 +225,13 @@ class BridgeLink:
                 # Local only: the offer holds relay addresses, no secrets.
                 with open(os.path.join(os.environ.get('PARTY_VOICE_DUMP', '.'), 'bridge_offer.json'), 'w') as f:
                     json.dump(offer, f)
-            await pc.setRemoteDescription(RTCSessionDescription(sdp=await resolve_candidates(fix_offer_sdp(offer['sdp'])), type='offer'))
+            try:
+                await pc.setRemoteDescription(RTCSessionDescription(sdp=await resolve_candidates(fix_offer_sdp(offer['sdp'])), type='offer'))
+            except Exception:
+                if DEBUG:  # keep the refused offer; the next one overwrites bridge_offer.json
+                    with open(os.path.join(os.environ.get('PARTY_VOICE_DUMP', '.'), 'bridge_offer-refused.json'), 'w') as f:
+                        json.dump(offer, f)
+                raise
             if first:
                 for t in {id(t.sender.transport): t.sender.transport for t in pc.getTransceivers()}.values():
                     add_network_info(t.transport._connection)

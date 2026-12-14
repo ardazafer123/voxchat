@@ -69,6 +69,9 @@ Sign out of that account in VoxChat and add it again with a fresh `npsso`.
 - **Join:** party invitations show on the **Parties** page. Click one to join. The refresh button checks for new ones.
 - **Host:** click **Start a party**, then invite friends from the list.
 - **During a call:** the round microphone button mutes you, and **Leave** ends the call for you.
+- **A friend too loud or too quiet?** Click their picture during a call. Set their volume just for you,
+  or mute them for you. VoxChat remembers each friend's volume.
+- **Your own volume:** set it in **Settings**, under **Microphone**. It works during a call too.
 - **Microphone and speakers:** pick them in **Settings** before you join. They can't be changed during a call.
 
 **Closing the window** keeps VoxChat running in the system tray (the menu bar on macOS), so a call keeps going.
@@ -83,6 +86,7 @@ and allow network access if the firewall asks (Windows).
 - Your sign-ins are saved only on your computer, in a `.config/psclient` folder in your home folder.
   On Windows that is `C:\Users\<your name>\.config\psclient`.
 - **Sign out** deletes that account's saved sign-in from your computer.
+- The volumes you set are saved in the same folder, in `volumes.json`.
 - Pictures and messages are not saved to disk.
 - VoxChat has no tracking and no servers of its own. It only talks to the network's servers,
   plus a public Google server that helps voice chat find a path through your router.

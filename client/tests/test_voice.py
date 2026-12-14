@@ -53,6 +53,37 @@ class CodecTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(played['quiet'], 0)
         tone.stop()
 
+    async def test_volumes_scale_own_mic_and_each_member(self):
+        tone = AudioInput(mode='tone')
+        full = np.abs((await tone.recv()).to_ndarray()).max()
+        tone.gain = .5
+        self.assertAlmostEqual(np.abs((await tone.recv()).to_ndarray()).max(), full / 2, delta=2)
+        output = AudioOutput()
+        output._stream = Mock()  # skip opening a real device
+        output.volumes = {'soft': .25}
+        frames = [await tone.recv() for _ in range(3)]
+        tone.gain = 1
+        loud = [await tone.recv() for _ in range(3)]
+
+        class Track:
+            def __init__(self, source):
+                self.source = source
+
+            async def recv(self):
+                if self.source:
+                    return self.source.pop()
+                await asyncio.sleep(1)
+
+        peaks = {}
+        for name, source in (('soft', frames), ('loud', loud)):
+            task = asyncio.create_task(output.consume(Track(source), name))
+            await asyncio.sleep(.05)
+            peaks[name] = max(int(np.abs(b).max()) for q in output._buffers.values() for b in q)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertLess(peaks['soft'], peaks['loud'] * .2)  # 0.25 of half-volume tone vs full tone
+        tone.stop()
+
     async def test_16k_packet_duration_and_signal(self):
         source = AudioInput(mode='tone')
         encoder, decoder = Opus16kEncoder(), Opus16kDecoder()

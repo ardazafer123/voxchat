@@ -24,16 +24,17 @@ BOOTSTRAP = ('https://mobile-pushcl.np.communication.playstation.net/np/serverad
 
 def tls_context() -> ssl.SSLContext:
     context = ssl.create_default_context()
-    # Some push hosts omit this public intermediate from their TLS chain.
-    # Keep hostname and chain verification enabled.
-    intermediate = Path(__file__).with_name('certs') / 'comodo-rsa-dv.pem'
-    if intermediate.exists():
-        context.load_verify_locations(cafile=str(intermediate))
+    # Some push hosts omit this public intermediate from their TLS chain, and Windows only
+    # adds the root to its store once something else needs it. Keep both checks enabled.
+    for name in ('comodo-rsa-dv.pem', 'comodo-rsa-root.pem'):
+        cert = Path(__file__).with_name('certs') / name
+        if cert.exists():
+            context.load_verify_locations(cafile=str(cert))
     return context
 
 
 def bootstrap(token: str) -> dict:
-    response = get_url(BOOTSTRAP, token)
+    response = get_url(BOOTSTRAP, token, context=tls_context())
     if response.status != 200 or not isinstance(response.body, dict):
         raise RuntimeError(f'Push bootstrap failed: HTTP {response.status}')
     data = response.body
