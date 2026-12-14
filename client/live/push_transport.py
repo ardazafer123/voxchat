@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import re
 import ssl
+import urllib.error
 
 from websockets.asyncio.client import connect
 
@@ -22,25 +23,35 @@ BOOTSTRAP = ('https://mobile-pushcl.np.communication.playstation.net/np/serverad
              '?keepAliveStatusType=6&fields=keepAliveStatus&version=3.0')
 
 
-def tls_context() -> ssl.SSLContext:
-    context = ssl.create_default_context()
-    # Some push hosts omit this public intermediate from their TLS chain, and Windows only
-    # adds the root to its store once something else needs it. Keep both checks enabled.
+def tls_context(bundled: bool = True) -> ssl.SSLContext:
+    """The push hosts' public CA certificates, shipped with the app, and nothing else.
+    Windows' store can hold a copy of the same root signed by another root it lacks, and
+    OpenSSL then picks that copy and fails. Hostname and chain checks stay on."""
+    if not bundled:
+        return ssl.create_default_context()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     for name in ('comodo-rsa-dv.pem', 'comodo-rsa-root.pem'):
-        cert = Path(__file__).with_name('certs') / name
-        if cert.exists():
-            context.load_verify_locations(cafile=str(cert))
+        context.load_verify_locations(cafile=str(Path(__file__).with_name('certs') / name))
     return context
 
 
-def bootstrap(token: str) -> dict:
-    response = get_url(BOOTSTRAP, token, context=tls_context())
+def bootstrap(token: str) -> tuple[dict, ssl.SSLContext]:
+    """The push server record, and the TLS context that verified it (used for the socket too)."""
+    context = tls_context()
+    try:
+        response = get_url(BOOTSTRAP, token, context=context)
+    except urllib.error.URLError as err:
+        if not isinstance(err.reason, ssl.SSLCertVerificationError):
+            raise
+        # The hosts may move to another CA one day; the system store can still vouch for it.
+        context = tls_context(bundled=False)
+        response = get_url(BOOTSTRAP, token, context=context)
     if response.status != 200 or not isinstance(response.body, dict):
         raise RuntimeError(f'Push bootstrap failed: HTTP {response.status}')
     data = response.body
     if not re.fullmatch(r'[a-z0-9-]+-pushcl\.np\.communication\.playstation\.net', data.get('fqdn', '')):
         raise RuntimeError('Unexpected push server address')
-    return data
+    return data, context
 
 
 class PushConnection:
@@ -56,7 +67,7 @@ class PushConnection:
         self.keepalive = {'clientKeepAliveInterval': 10000, 'clientKeepAliveTimeout': 40000}
 
     async def __aenter__(self):
-        data = await asyncio.to_thread(bootstrap, self.token)
+        data, context = await asyncio.to_thread(bootstrap, self.token)
         headers = {
             'Authorization': 'Bearer ' + self.token,
             'X-PSN-RECONNECTION': 'false', 'X-PSN-OS-VER': '14',
@@ -65,7 +76,7 @@ class PushConnection:
         }
         self.ws = await connect(push.socket_url(data['fqdn']), additional_headers=headers,
                                 subprotocols=['np-pushpacket'], compression=None,
-                                user_agent_header=None, ssl=tls_context(),
+                                user_agent_header=None, ssl=context,
                                 ping_interval=None, open_timeout=20, close_timeout=3,
                                 max_size=1 << 20, proxy=None)
         self._reader = asyncio.create_task(self._read())

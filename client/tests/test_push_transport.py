@@ -60,3 +60,33 @@ class PushTransportTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, 'QueueFull'):
             await connection.receive(.5)
         await connection.close()
+
+
+class PushTlsTest(unittest.TestCase):
+    def test_bundled_context_trusts_only_shipped_certs(self):
+        import ssl
+        from live.push_transport import tls_context
+        context = tls_context()
+        self.assertEqual(sorted(c['subject'][-1][0][1] for c in context.get_ca_certs()),
+                         ['COMODO RSA Certification Authority', 'COMODO RSA Domain Validation Secure Server CA'])
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_bootstrap_falls_back_to_system_store_only_for_certificate_errors(self):
+        import ssl
+        import urllib.error
+        from unittest.mock import patch
+        from live import push_transport
+        from live.transport import Response
+        record = Response(200, {'fqdn': 'xx-pushcl.np.communication.playstation.net'}, {})
+        bad_cert = urllib.error.URLError(ssl.SSLCertVerificationError('unable to get issuer certificate'))
+        with patch.object(push_transport, 'get_url', side_effect=[bad_cert, record]) as get:
+            data, context = push_transport.bootstrap('token')
+        self.assertEqual(data['fqdn'], 'xx-pushcl.np.communication.playstation.net')
+        self.assertEqual(len(get.call_args_list), 2)
+        first, second = (call.kwargs['context'] for call in get.call_args_list)
+        self.assertIsNot(first, second)
+        self.assertIs(context, second)  # the socket then uses the context that worked
+        with patch.object(push_transport, 'get_url', side_effect=urllib.error.URLError('offline')):
+            with self.assertRaises(urllib.error.URLError):
+                push_transport.bootstrap('token')
